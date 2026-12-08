@@ -46,20 +46,50 @@
     text-align: center; font-size: 12px; letter-spacing: .1em;
     color: rgba(180, 205, 240, .55); pointer-events: none; user-select: none;
   }
+  .cam-btn {
+    position: fixed; left: 16px; bottom: 16px; z-index: 20;
+    padding: 10px 16px; border-radius: 24px;
+    border: 1px solid rgba(140, 190, 255, .4);
+    background: rgba(40, 70, 120, .55); color: #dbe9ff;
+    font-size: 14px; cursor: pointer; user-select: none;
+    -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+    box-shadow: 0 0 18px rgba(80, 140, 255, .2);
+    transition: background .2s;
+  }
+  .cam-btn:hover { background: rgba(60, 100, 160, .72); }
+  .cam-preview {
+    position: fixed; right: 16px; bottom: 16px; z-index: 20;
+    width: 168px; height: 126px; object-fit: cover;
+    border-radius: 14px; transform: scaleX(-1);
+    border: 2px solid rgba(140, 190, 255, .45);
+    box-shadow: 0 0 22px rgba(80, 140, 255, .3);
+    background: #000; display: none;
+  }
+  .cam-preview.on { display: block; }
+  .gesture-hud {
+    position: fixed; right: 16px; bottom: 150px; z-index: 20;
+    font-size: 13px; color: #a9c8ff; text-align: right;
+    pointer-events: none; text-shadow: 0 0 8px #000;
+    letter-spacing: .04em;
+  }
 </style>
 </head>
 <body>
 <canvas id="scene"></canvas>
 <div class="badge">🎄 v17.6</div>
 <div class="title">Merry Christmas</div>
-<div class="hint">拖动翻转 · 双指/滚轮缩放 · 点击照片放大 · 捏合收缩复原</div>
+<div class="hint">拖动翻转 · 双指/滚轮缩放 · 点击照片放大 · 捏合收缩复原 · 可开启摄像头手势</div>
 
+<button id="camBtn" class="cam-btn">🎥 开启摄像头手势</button>
+<video id="cam" class="cam-preview" autoplay muted playsinline webkit-playsinline></video>
+<div id="gestureHud" class="gesture-hud"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous" async onerror="window.__handsLoadErr=true"></script>
 <script>
 (function () {
   "use strict";
 
   // ====== 照片配置：想放真实照片时，把文件名/网址填进这个数组即可 ======
-  // 例如：["photos/1.jpg", "photos/us.png", "https://xxx/a.jpg"]
   var PHOTO_SRCS = [
     "photos/1.jpg", "photos/2.jpg", "photos/3.jpg", "photos/4.jpg", "photos/5.jpg"
   ];
@@ -84,6 +114,7 @@
 
   let state = "normal";          // normal | boom | restore
   let selectedPhoto = null;
+  let nextPhotoIdx = 0;
 
   let t0 = performance.now();
 
@@ -92,6 +123,14 @@
   let dragPrevX = 0;
   let pinchPrevDist = 0;
   let downInfo = null;
+
+  // ---- 摄像头手势状态 ----
+  let handActive = false;
+  let handXSm = 0.5, handPalmSm = 0.19;
+  let handXTarget = 0.5, handPalmTarget = 0.19;
+  let handGesture = "none", handLastGesture = "none";
+  let handLastSeen = 0, lastActionT = 0;
+  let camRunning = false, hands = null, camStream = null, camVideo = null;
 
   function rand(a, b) { return a + Math.random() * (b - a); }
   function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
@@ -108,7 +147,6 @@
     c.closePath();
   }
 
-  // ---------- 生成照片占位贴图 ----------
   const EMOJIS = ["🎄", "🎁", "⭐", "❄️", "🔔", "🕯️", "🍬", "🎅"];
   const HUES = [[255, 170, 120], [150, 200, 255], [150, 235, 170], [255, 190, 220], [195, 180, 255], [255, 225, 150]];
   function makePhotoTexture(i) {
@@ -121,7 +159,6 @@
     grd.addColorStop(1, "rgba(18,28,48,1)");
     g.fillStyle = grd;
     g.fillRect(0, 0, 320, 400);
-    // 装饰小圆
     for (let k = 0; k < 22; k++) {
       g.globalAlpha = 0.10 + Math.random() * 0.18;
       g.fillStyle = "#ffffff";
@@ -130,15 +167,12 @@
       g.fill();
     }
     g.globalAlpha = 1;
-    // emoji
     g.font = '150px "Segoe UI Emoji","Apple Color Emoji",sans-serif';
     g.textAlign = "center"; g.textBaseline = "middle";
     g.fillText(EMOJIS[i % EMOJIS.length], 160, 175);
-    // 标签
     g.fillStyle = "rgba(255,255,255,.92)";
     g.font = 'bold 30px "Segoe UI","Microsoft YaHei",sans-serif';
     g.fillText("Memory " + (i + 1 < 10 ? "0" : "") + (i + 1), 160, 340);
-    // 内描边
     g.strokeStyle = "rgba(255,255,255,.55)";
     g.lineWidth = 6;
     g.strokeRect(12, 12, 296, 376);
@@ -165,7 +199,6 @@
   }
 
   function buildScene() {
-    // 针叶
     needles = [];
     const N = 1600;
     for (let i = 0; i < N; i++) {
@@ -186,7 +219,6 @@
       });
     }
 
-    // 灯绳上的灯泡（螺旋缠绕）
     lights = [];
     const M = 110;
     const turns = 10;
@@ -208,7 +240,6 @@
       });
     }
 
-    // 照片
     photos = [];
     const seeds = [
       { phi: 0.4, t: 0.34 }, { phi: 2.1, t: 0.52 }, { phi: 3.6, t: 0.38 },
@@ -280,7 +311,6 @@
     return ph.tex;
   }
 
-  // 等比裁剪填充，避免真实照片被拉伸变形
   function drawCover(src, x, y, w, h) {
     const iw = src.naturalWidth || src.width;
     const ih = src.naturalHeight || src.height;
@@ -337,10 +367,11 @@
     if (done) { state = "normal"; selectedPhoto = null; }
   }
 
+  // photo 传 null 时：整棵树炸散、不放大任何照片
   function burst(photo) {
     state = "boom";
-    selectedPhoto = photo;
-    photo.appear = 0;
+    selectedPhoto = photo || null;
+    if (photo) photo.appear = 0;
     const cxE = cx, cyE = baseY - treeH * 0.45 * zoom;
     const seed = function (o) {
       const p = project(o.phi, o.rr, o.t);
@@ -379,7 +410,18 @@
     const time = (now - t0) / 1000;
 
     if (state === "normal") {
-      if (!dragging && pointers.size === 0) {
+      if (handActive) {
+        handXSm += (handXTarget - handXSm) * 0.2;
+        handPalmSm += (handPalmTarget - handPalmSm) * 0.2;
+        if (handGesture !== "fist" && handGesture !== "pinch") {
+          rotY += (handXSm - 0.5) * 0.05;
+        }
+        if (handGesture === "open") {
+          const tz = clamp(handPalmSm / 0.19, 0.6, 2.2);
+          zoom += (tz - zoom) * 0.06;
+        }
+        velocity = 0;
+      } else if (!dragging && pointers.size === 0) {
         rotY += velocity; velocity *= 0.95;
         if (Math.abs(velocity) < 0.0004) { velocity = 0; rotY += 0.0032; }
       }
@@ -391,7 +433,6 @@
 
     ctx.clearRect(0, 0, W, H);
 
-    // 背景星
     for (const s of starsBg) {
       let tw = 0.5 + 0.5 * Math.sin(time * s.speed + s.phase);
       ctx.globalAlpha = 0.25 + tw * 0.6;
@@ -402,15 +443,12 @@
     }
     ctx.globalAlpha = 1;
 
-    // 树干
     let trunkW = 20 * zoom, trunkH = 34 * zoom;
     ctx.fillStyle = "#3b2416";
     ctx.fillRect(cx - trunkW / 2, baseY - 4 * zoom, trunkW, trunkH);
 
-    // 灯绳（在粒子之后绘制以形成缠绕感）
     drawRope();
 
-    // 收集并排序
     const list = [];
     for (const n of needles) {
       const p = project(n.phi, n.rr, n.t);
@@ -477,7 +515,6 @@
       }
     }
 
-    // 顶部大星星
     let starX = cx, starY = baseY - treeH * zoom - Math.min(W, H) * 0.03;
     let pulse = 0.85 + 0.15 * Math.sin(time * 2.5);
     let R = Math.min(W, H) * 0.035 * pulse * zoom;
@@ -499,7 +536,6 @@
     ctx.fill();
     ctx.restore();
 
-    // 火花
     for (let i = sparks.length - 1; i >= 0; i--) {
       let p = sparks[i];
       p.x += p.vx; p.y += p.vy; p.vy += 0.06; p.life -= 0.02;
@@ -512,7 +548,6 @@
     }
     ctx.globalAlpha = 1;
 
-    // 雪花
     for (const f of snow) {
       f.y += f.vy;
       f.x += Math.sin(time * 0.8 + f.phase) * f.drift * 0.6;
@@ -527,7 +562,6 @@
     }
     ctx.globalAlpha = 1;
 
-    // 放大照片（最上层）
     if (selectedPhoto) drawEnlarged(selectedPhoto);
 
     requestAnimationFrame(frame);
@@ -562,7 +596,7 @@
     ctx.textAlign = "center";
     ctx.textBaseline = "alphabetic";
     ctx.font = '15px "Segoe UI","PingFang SC","Microsoft YaHei",sans-serif';
-    ctx.fillText("双指捏合收缩 · 滚轮向下 · 点击任意处  复原", W / 2, ccy + h / 2 + pad + 30);
+    ctx.fillText("张开手掌 · 捏合 · 点击任意处  复原", W / 2, ccy + h / 2 + pad + 30);
     ctx.globalAlpha = 1;
   }
 
@@ -579,7 +613,7 @@
     }
   }
 
-  // ---------- 手势 ----------
+  // ---------- 触摸 / 鼠标 ----------
   canvas.addEventListener("pointerdown", function (e) {
     try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -655,6 +689,146 @@
   });
 
   window.addEventListener("resize", resize);
+
+  // ================= 摄像头手势（MediaPipe Hands） =================
+  function setCamBtn(txt) {
+    const b = document.getElementById("camBtn");
+    if (b) b.textContent = txt;
+  }
+  function updateGestureHUD() {
+    const el = document.getElementById("gestureHud");
+    if (!el) return;
+    if (!handActive) { el.textContent = ""; return; }
+    const map = { none: "✋ 已识别到手", open: "🖐 张开 · 缩放", fist: "✊ 握拳", pinch: "🤏 捏合" };
+    el.textContent = map[handGesture] || "";
+  }
+
+  function classifyHand(lm) {
+    const w = lm[0];
+    const d = function (a, b) {
+      const dx = a.x - b.x, dy = a.y - b.y, dz = (a.z || 0) - (b.z || 0);
+      return Math.sqrt(dx * dx + dy * dy + dz * dz);
+    };
+    const ext = function (tip, pip) { return d(lm[tip], w) > d(lm[pip], w) * 1.03; };
+    const eI = ext(8, 6), eM = ext(12, 10), eR = ext(16, 14), eP = ext(20, 18);
+    let cnt = (eI ? 1 : 0) + (eM ? 1 : 0) + (eR ? 1 : 0) + (eP ? 1 : 0);
+    const palm = d(lm[0], lm[9]) || 1e-4;
+    const pd = d(lm[4], lm[8]);
+    const iw = d(lm[8], lm[0]);
+    const hx = (lm[0].x + lm[9].x) / 2;
+    let g = "none";
+    if (pd < palm * 0.7 && iw > palm * 0.8 && cnt <= 3) g = "pinch";
+    else if (cnt >= 4) g = "open";
+    else if (cnt <= 1) g = "fist";
+    return { g: g, hx: hx, palm: palm, cnt: cnt, pd: pd };
+  }
+
+  function onPinch(now) {
+    if (state === "normal") {
+      lastActionT = now;
+      if (photos.length > 0) {
+        const ph = photos[nextPhotoIdx % photos.length];
+        nextPhotoIdx++;
+        burst(ph);
+      }
+    }
+  }
+  function onFist(now) {
+    if (state === "normal") { lastActionT = now; burst(null); }
+  }
+  function onOpen(now) {
+    if (state === "boom") { lastActionT = now; restore(); }
+  }
+
+  function onHandResults(res) {
+    const now = performance.now();
+    const lms = res.multiHandLandmarks;
+    if (lms && lms.length > 0) {
+      const c = classifyHand(lms[0]);
+      handXTarget = c.hx;
+      handPalmTarget = c.palm;
+      handLastSeen = now;
+      handActive = true;
+      handGesture = c.g;
+      if (c.g !== handLastGesture) {
+        if (now - lastActionT > 300) {
+          if (c.g === "pinch") onPinch(now);
+          else if (c.g === "fist") onFist(now);
+          else if (c.g === "open") onOpen(now);
+        }
+        handLastGesture = c.g;
+      }
+    } else {
+      if (now - handLastSeen > 350) {
+        handActive = false;
+        handGesture = "none";
+        handLastGesture = "none";
+      }
+    }
+    updateGestureHUD();
+  }
+
+  function sendFrames() {
+    if (!camRunning) return;
+    if (camVideo && camVideo.readyState >= 2) {
+      hands.send({ image: camVideo }).then(function () {
+        if (camRunning) requestAnimationFrame(sendFrames);
+      }).catch(function () {
+        if (camRunning) requestAnimationFrame(sendFrames);
+      });
+    } else {
+      requestAnimationFrame(sendFrames);
+    }
+  }
+
+  function startHands() {
+    hands = new Hands({
+      locateFile: function (f) {
+        return "https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/" + f;
+      }
+    });
+    hands.setOptions({
+      maxNumHands: 1,
+      modelComplexity: 0,
+      minDetectionConfidence: 0.55,
+      minTrackingConfidence: 0.5
+    });
+    hands.onResults(onHandResults);
+    camRunning = true;
+    setCamBtn("🎥 手势已开启");
+    sendFrames();
+  }
+
+  function initCamera() {
+    if (camRunning) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setCamBtn("❌ 浏览器不支持摄像头");
+      return;
+    }
+    if (typeof Hands === "undefined") {
+      setCamBtn(window.__handsLoadErr ? "❌ 手势模型加载失败(需联网)" : "⏳ 手势模型加载中…");
+      setTimeout(function () { if (typeof Hands !== "undefined" && !camRunning) initCamera(); }, 1200);
+      return;
+    }
+    camVideo = document.getElementById("cam");
+    setCamBtn("⏳ 正在请求摄像头…");
+    navigator.mediaDevices.getUserMedia({
+      video: { width: 640, height: 480, facingMode: "user" },
+      audio: false
+    }).then(function (stream) {
+      camStream = stream;
+      camVideo.srcObject = stream;
+      camVideo.classList.add("on");
+      const pr = camVideo.play();
+      if (pr && pr.catch) pr.catch(function () {});
+      startHands();
+    }).catch(function (err) {
+      setCamBtn(err && err.name === "NotAllowedError" ? "❌ 摄像头被拒绝" : "❌ 无法打开摄像头");
+    });
+  }
+
+  const camBtnEl = document.getElementById("camBtn");
+  if (camBtnEl) camBtnEl.addEventListener("click", initCamera);
 
   resize();
   requestAnimationFrame(frame);
